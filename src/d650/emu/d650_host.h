@@ -37,6 +37,8 @@ extern "C" {
 #define D650_IN_COUNT 40
 #define D650_IN_RUN   32
 #define D650_IN_TAP   33
+#define D650_IN_FILL  34   // the 606 has no FILL; slot present so the shared
+                           // panel-sim driver (claim-017) compiles. has_fill=0.
 #define D650_IN_CLOCK 35
 
 // External uPD444 store: 2048 nibbles packed 2 per byte (even nibble = low 4
@@ -90,6 +92,9 @@ void d650_init(d650_host *h, const uint8_t *rom, const d650_drivers *drv);
 uint32_t d650_step(d650_host *h);
 
 // Run at least `cycles` machine cycles (batched; cheaper than stepping).
+// CPU accessor, matching the 808's d650_host interface so the shared panel-sim
+// driver (claim-017) can reach the core (e.g. the pc for its debug line).
+#define D650_CPU(h) (&(h)->cpu)
 static inline uint32_t d650_run(d650_host *h, uint32_t cycles) {
   return ucom4_run(&h->cpu, cycles);
 }

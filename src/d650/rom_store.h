@@ -13,9 +13,11 @@
 // mod 256. The web editor converts a raw 2048-byte .bin dump into this format
 // (or forwards an existing recpu-format .syx).
 //
-// Storage: internal EEPROM (combined.h map). Data at EE_ROM_DATA, sum16 at
-// EE_ROM_SUM, magic byte at EE_ROM_MAGIC written LAST, so a torn upload can
-// never validate at boot. The emulator runs the ROM from a 2 KB SRAM copy
+// Storage: internal EEPROM, or the SPI FRAM on SUPEROS_FRAM builds -- the
+// d650_st_* shims in combined.h pick the backend; the map is the same. Data
+// at EE_ROM_DATA, sum16 at EE_ROM_SUM, magic byte at EE_ROM_MAGIC written
+// LAST, so a torn upload can never validate at boot. The emulator runs the
+// ROM from a 2 KB SRAM copy
 // (UCOM4_ROM_RD is redirected by D650_ROM_IN_RAM in the combined build; a RAM
 // fetch is a cycle cheaper than the LPM it replaces, so the interpreter's
 // timing margin is preserved).
@@ -32,28 +34,36 @@ static inline uint16_t rom_sum16(const uint8_t *p) {
   return s;
 }
 
-// EEPROM -> dst. True only if the stored ROM is present and checksums clean.
+// Store -> dst. True only if the stored ROM is present and checksums clean.
 static bool rom_load(uint8_t *dst) {
-  if (eeprom_read_byte(EE_ROM_MAGIC) != EE_ROM_MAGIC_VAL) return false;
-  eeprom_read_block(dst, EE_ROM_DATA, D650_ROM_SIZE);
-  const uint16_t want = (uint16_t)eeprom_read_byte(EE_ROM_SUM)
-                      | ((uint16_t)eeprom_read_byte(EE_ROM_SUM + 1) << 8);
+  if (d650_st_read(EE_ROM_MAGIC) != EE_ROM_MAGIC_VAL) return false;
+  d650_st_read_block(dst, EE_ROM_DATA, D650_ROM_SIZE);
+  const uint16_t want = (uint16_t)d650_st_read(EE_ROM_SUM)
+                      | ((uint16_t)d650_st_read(EE_ROM_SUM + 1) << 8);
   return rom_sum16(dst) == want;
 }
 
-// src -> EEPROM. Blocking, worst case ~7 s of 3.3 ms byte programs; call only
-// from the upload paths, petting the 8 s loop watchdog as it goes. The magic
-// is invalidated first and rewritten last.
+// src -> store. On EEPROM: blocking, worst case ~7 s of 3.3 ms byte programs;
+// call only from the upload paths, petting the 8 s loop watchdog as it goes.
+// On FRAM: 64-byte chunks, ~20 ms total. The magic is invalidated first and
+// rewritten last either way.
 static void rom_save(const uint8_t *src) {
-  eeprom_update_byte(EE_ROM_MAGIC, 0xFF);
+  d650_st_write(EE_ROM_MAGIC, 0xFF);
+#ifdef SUPEROS_FRAM
+  for (uint16_t i = 0; i < D650_ROM_SIZE; i += 64) {
+    d650_st_write_block(src + i, EE_ROM_DATA + i, 64);
+    wdt_reset();
+  }
+#else
   for (uint16_t i = 0; i < D650_ROM_SIZE; ++i) {
-    eeprom_update_byte(EE_ROM_DATA + i, src[i]);
+    d650_st_write(EE_ROM_DATA + i, src[i]);
     if ((i & 0x3F) == 0) wdt_reset();
   }
+#endif
   const uint16_t s = rom_sum16(src);
-  eeprom_update_byte(EE_ROM_SUM, (uint8_t)(s & 0xFF));
-  eeprom_update_byte(EE_ROM_SUM + 1, (uint8_t)(s >> 8));
-  eeprom_update_byte(EE_ROM_MAGIC, EE_ROM_MAGIC_VAL);
+  d650_st_write(EE_ROM_SUM, (uint8_t)(s & 0xFF));
+  d650_st_write(EE_ROM_SUM + 1, (uint8_t)(s >> 8));
+  d650_st_write(EE_ROM_MAGIC, EE_ROM_MAGIC_VAL);
   wdt_reset();
 }
 

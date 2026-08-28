@@ -94,6 +94,12 @@ struct MidiClockIn {
 /// panel LEDs match.
 void midi_rx_poll(Engine &eng, uint8_t &disp_group, MidiClockIn &mc);
 
+/// Release the Start/Continue transport latch without a received Stop.
+/// loop() calls this when the external clock has been silent past its
+/// timeout: the master is gone (cable pulled, app closed) and the Stop that
+/// would clear the latch can never arrive.
+void midi_transport_clear();
+
 /// Outgoing-side housekeeping: broadcast 0x1E on stopped selection changes and
 /// on every run->stop, service queued pattern/track dumps, and pump the TX
 /// queue. Call once per loop pass, AFTER transport/mode processing (it reads
@@ -130,6 +136,10 @@ void midi_send_pattern_dump(uint8_t pat);
 /// is cleared by this call.
 bool midi_take_save_request(const Engine &eng);
 
+/// SysEx 0x4A: the host asked for a reboot into the resident SysEx bootloader.
+/// True once per request; main.cpp flushes edits and performs the jump.
+bool midi_take_boot_request();
+
 /// Firmware-switch request from SysEx 0x4D (combined builds): returns the
 /// requested firmware id once, then -1. main.cpp flushes and reboots.
 int8_t midi_take_fw_switch();
@@ -144,3 +154,12 @@ void midi_send_settings();
 /// g_settings; the caller then calls save_settings(g_settings) for the flash
 /// write. The request is cleared by this call.
 bool midi_take_settings_save(const Engine &eng);
+
+/// Persistent-store health, for the SysEx 0x46 probe. Defined next to
+/// flash_persist.h (main.cpp) because the store instance lives in that
+/// translation unit. A dead store is otherwise invisible from the host: the
+/// RAM pattern cache answers every read-back, so pushes look like they
+/// persisted until a reboot discards the cache (claim-029).
+uint8_t store_probe_state();       ///< 0 ok, 1 no SPM service, 2 mount failed, 3 not mounted
+uint8_t store_probe_write_fails(); ///< pattern writes rejected since boot (saturates at 255)
+uint8_t store_probe_stored_len(uint8_t pat);  ///< stored record length, 0 = absent/rejected

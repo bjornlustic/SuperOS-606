@@ -155,8 +155,26 @@ static void midi_task(void) {
 }
 
 int main(void) {
+  // SysEx entry flag FIRST: the app parks BOOT_MAGIC in GPIOR0 before its
+  // `jmp 0x1F000` (main.cpp, SysEx 0x4A), so a MIDI-requested update stays
+  // resident with no hand on the panel. Consumed immediately -- any real
+  // reset (power-on, watchdog, EXECUTE-then-reset) reads 0 and falls
+  // through to the app as before. Until 2026-08-27 this flag was written by
+  // the app and checked by NOBODY, so 0x4A bounced straight back to the app
+  // and the only way in was holding TAP at power-on.
+  uint8_t stay = (GPIOR0 == 0xB7);   // BOOT_MAGIC, keep in sync with main.cpp
+  GPIOR0 = 0;
+  // Stash the reset cause for the app's diagnostics (combined.cpp reads
+  // GPIOR1 into superos_bootcause_mirror), THEN clear it: WDRF pins WDE on,
+  // and once MCUSR is zeroed the cause is gone for good.
+  GPIOR1 = MCUSR;
   MCUSR = 0;     // clear WDRF so a watchdog reboot can't pin WDE on
   wdt_disable();
+  // Full-speed clock, whatever the app was running: the 4 MHz app envs
+  // divide the core via CLKPR and a jump here does not reset it, which
+  // would leave the 31250-baud divisor 4x wrong. Timed sequence.
+  CLKPR = (1 << CLKPCE);
+  CLKPR = 0;
   DDRF = 0xFF; // select pin outputs
   DDRB = 0x00; // button inputs
   uart_init();
@@ -165,7 +183,7 @@ int main(void) {
   PORTF = 0x00;
   PORTF = 0x0F;
   _delay_ms(40);
-  if (PINB & (1 << 1)) { // hold WRITE/NEXT/TAP to stay in bootloader
+  if (stay || (PINB & (1 << 1))) { // SysEx 0x4A entry, or hold WRITE/NEXT/TAP
     // indicate bootloader mode on the 606's own step LEDs: blink steps 1-4
     // twice, then hold step 1 solid while waiting for SysEx
     for (uint8_t i = 0; i < 4; ++i) {

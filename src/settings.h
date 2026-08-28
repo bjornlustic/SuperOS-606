@@ -31,14 +31,30 @@ enum : uint8_t { CLK_SRC_MIDI = 0, CLK_SRC_INTERNAL = 1 };
 enum : uint8_t { OUT_MODE_OUT = 0, OUT_MODE_THRU = 1 };
 
 struct Settings {
-  uint8_t midi_channel = 0;             // 0 = omni, 1..16
-  uint8_t clock_source = CLK_SRC_MIDI;  // CLK_SRC_*
+  uint8_t midi_channel = 1;             // 0 = omni, 1..16. Default channel 1
+                                        // (user decision 2026-08-27: omni off
+                                        // by default; omni stays selectable in
+                                        // the channel submenu via WRITE/NEXT).
+  uint8_t clock_source = CLK_SRC_MIDI;  // CLK_SRC_* (the 2026-08-27 INTERNAL
+                                        // diagnostic flip is reverted: the
+                                        // clean GitHub-v0.5 control run had
+                                        // clock_source MIDI, so the EMI-faked-
+                                        // 0xF8 theory is dead and MIDI stays
+                                        // the shipping default)
   uint8_t out_mode     = OUT_MODE_OUT;  // OUT_MODE_*
+  uint8_t sysex_enable = 1;             // 1 = editor SysEx link live (in AND
+                                        // out); 0 = every SysEx in is ignored
+                                        // and none is sent. Notes, clock and
+                                        // transport are unaffected. When off,
+                                        // the ONLY ways back on are the config
+                                        // menu (step 2) or a settings wipe:
+                                        // SysEx 0x32 cannot re-enable itself.
 
   void sanitize() {
-    if (midi_channel > 16)               midi_channel = 0;
+    if (midi_channel > 16)               midi_channel = 1;
     if (clock_source > CLK_SRC_INTERNAL) clock_source = CLK_SRC_MIDI;
     if (out_mode     > OUT_MODE_THRU)    out_mode     = OUT_MODE_OUT;
+    if (sysex_enable > 1)                sysex_enable = 1;
   }
 };
 

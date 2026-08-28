@@ -597,6 +597,14 @@
           title="Send the ROM to the 606 over MIDI. The 606 must be in D650C mode: with no ROM installed it waits there automatically (steps 1 and 9 blink alternately)">&#8593; Send to 606</button>
       </div>
     </div>
+    <div class="group">
+      <span class="lbl">FRAM<br>(303 CPU)</span>
+      <div class="group-inner" style="gap:6px;flex-wrap:wrap">
+        <button class="btn" id="btnFramProbe"
+          title="Probe the CY15B104Q pattern-storage FRAM on the SuperOS-303 CPU board: reads the chip ID and does a write/readback test (SysEx 0x38). Boards without the FRAM read as a dead bus">Probe FRAM</button>
+        <span id="framStatus" style="font-size:11px;font-weight:600">not probed</span>
+      </div>
+    </div>
   </div>
 
   <!-- Pattern group tabs + pattern pills -->
@@ -859,6 +867,8 @@
   var CMD_ROM_STATUS    = 0x37;   // 606 -> editor: 0 none, 1 EEPROM upload,
                                   //                2 embedded build, 0x7F n/a
   var CMD_VERSION       = 0x35;   // 606 -> editor: ASCII version + git rev
+  var CMD_FRAM_PROBE    = 0x38;   // editor -> 606: probe the 303-CPU-board FRAM
+  var CMD_FRAM_STATUS   = 0x39;   // 606 -> editor: pack7 [id[9], status_reg, rw_result]
   var ACK_NAMES = ['ok', 'bad_checksum', 'bad_index', 'bad_length'];
 
   var LS_KEY       = 'superos606_data_v1';
@@ -2248,6 +2258,14 @@
         'If nothing happens, put it in D650C mode first: hold FUNCTION, tap CLEAR, press step 9.', 'log-edit');
   });
 
+  // FRAM probe (303 CPU board): 0x38 request; the 0x39 reply updates #framStatus.
+  document.getElementById('btnFramProbe').addEventListener('click', function() {
+    if (!midiOut) { log('FRAM probe skipped: connect MIDI output first', 'log-err'); return; }
+    var el = document.getElementById('framStatus');
+    if (el) { el.textContent = 'probing...'; el.style.color = ''; }
+    sendSysex(new Uint8Array([SYX_MFR, CMD_FRAM_PROBE]));
+  });
+
   function loadJSONObject(obj) {
     if (!obj || typeof obj !== 'object') { showErrorToast('Unrecognized file'); return; }
     if (obj.type === '606-pattern') {
@@ -2527,6 +2545,26 @@
         lastRomStatusSeen = txt;
         log('606 reports ' + txt, 'log-syx');
       }
+      return;
+    }
+
+    if (cmd === CMD_FRAM_STATUS) { // FRAM probe reply: pack7 [id[9], status_reg, rw_result]
+      var fr = unpack7(bytes.subarray(2), 11);
+      var frEl = document.getElementById('framStatus');
+      var idHex = '';
+      for (var fi = 0; fi < 9; fi++) idHex += (fr[fi] < 16 ? '0' : '') + fr[fi].toString(16).toUpperCase() + (fi < 8 ? ' ' : '');
+      var isCypress = fr[6] === 0xC2;   // 6x 0x7F continuation then 0xC2 <prod> <rev>
+      var dead = fr.every(function(b, i) { return i >= 9 || b === 0x00; }) ||
+                 fr.every(function(b, i) { return i >= 9 || b === 0xFF; });
+      var framOk = isCypress && fr[10] === 0;
+      if (frEl) {
+        frEl.textContent = dead   ? 'no FRAM (dead bus)'
+                         : framOk ? 'OK (Cypress, r/w pass)'
+                         : (fr[10] !== 0 ? 'FAIL: readback mismatch' : 'unknown ID');
+        frEl.style.color = framOk ? 'var(--green, #3a3)' : 'var(--red, #c33)';
+      }
+      log('FRAM probe: id=[' + idHex + '] sr=0x' + fr[9].toString(16) + ' rw=' + (fr[10] === 0 ? 'pass' : 'fail'),
+          framOk ? 'log-ack' : 'log-err');
       return;
     }
 

@@ -31,9 +31,12 @@
 #include <Arduino.h>
 #include <avr/eeprom.h>
 #include <avr/wdt.h>
+#include <util/delay.h>
 #include "pins.h"
+#include "usb_sof.h"
 #include "hw.h"
 #include "combined.h"
+#include "settings.h"   // shared global config (g_settings), loaded/saved via combined_settings_*
 extern "C" {
 #include "emu/ucom4.h"
 #include "emu/d650_host.h"
@@ -66,14 +69,60 @@ static const uint8_t NOTE_OF_BIT[7] = { 45, 38, 36, 42, 46, 49, 50 };
 static uint8_t  s_off_note[8], s_off_n = 0;   // pending note-offs (one batch)
 static uint32_t s_off_ms = 0;
 
+#ifdef D650_CYCLE_PROBE
+// Emulated-throughput probe (GOAL.md G5). BENCH BUILD ONLY, gated by
+// -DD650_CYCLE_PROBE (env:combined-rom-usb-4mhz-probe); never in a shipping
+// image. Accumulates emulated machine cycles run by d650_run and publishes
+// cycles/s once every 4 s to EEPROM 0x010, the same layout the 808 probe uses so
+// one host reader serves both:
+//   EEPROM 0x010..0x017:  5A | cycles/s (u32 LE) | passes/s (u16 LE) | A5
+// 0x010 is in the 606's free EEPROM window (combined.h: below EE_EMU_PATT at
+// 0x020), so it cannot collide with the pattern store or the ROM. The number
+// that matters is cycles/s vs the real chip's 113636. Readback is headless:
+// SuperOS SysEx 0x42 (midi.cpp, same guard) reports it over USB, so no ISP is
+// needed -- flash the probe build, 0x4D into the emulator to run it, 0x4D back,
+// then send 7D 42.
+// Derived from the map in combined.h, not repeated as a literal: the bare
+// 0x010 here and the bare 0x010 in midi.cpp's 0x42 reader were two copies
+// of one address that nothing tied together, which is the shape A808 found
+// (4d794ac) and CORE broadcast on 2026-08-26.
+#define CYC_PROBE_BASE ((uint8_t *)(uintptr_t)EE_A_CYC_PROBE)
+static_assert(EE_N_CYC_PROBE == 8, "the cycle probe writes 8 bytes");
+static uint32_t s_cyc_acc = 0;
+static uint16_t s_pass_acc = 0;
+static uint32_t s_cyc_ms = 0;
+static void cycle_probe(uint32_t ran) {
+  s_cyc_acc += ran;
+  s_pass_acc++;
+  const uint32_t now = millis();
+  const uint32_t dt = now - s_cyc_ms;
+  if (dt < 4000) return;                        // ~27 ms of EEPROM writes / window
+  s_cyc_ms = now;
+  const uint32_t cps = (uint32_t)((uint64_t)s_cyc_acc * 1000u / dt);
+  const uint16_t pps = (uint16_t)((uint32_t)s_pass_acc * 1000u / dt);
+  s_cyc_acc = 0; s_pass_acc = 0;
+  eeprom_write_byte(CYC_PROBE_BASE + 0, 0x5A);
+  eeprom_write_byte(CYC_PROBE_BASE + 1, (uint8_t)(cps));
+  eeprom_write_byte(CYC_PROBE_BASE + 2, (uint8_t)(cps >> 8));
+  eeprom_write_byte(CYC_PROBE_BASE + 3, (uint8_t)(cps >> 16));
+  eeprom_write_byte(CYC_PROBE_BASE + 4, (uint8_t)(cps >> 24));
+  eeprom_write_byte(CYC_PROBE_BASE + 5, (uint8_t)(pps));
+  eeprom_write_byte(CYC_PROBE_BASE + 6, (uint8_t)(pps >> 8));
+  eeprom_write_byte(CYC_PROBE_BASE + 7, 0xA5);
+}
+#endif
+
 static inline void tx3(uint8_t a, uint8_t b, uint8_t c) {
   if (Serial1.availableForWrite() >= 3) {      // drop, never block the loop
     Serial1.write(a); Serial1.write(b); Serial1.write(c);
   }
 #ifdef SUPEROS_USB_MIDI
-  // mirror the drum notes over USB-C (drops instantly when not enumerated)
-  if ((a & 0xF0) == 0x90)      usbMIDI.sendNoteOn(b, c, (uint8_t)((a & 0x0F) + 1));
-  else if ((a & 0xF0) == 0x80) usbMIDI.sendNoteOff(b, c, (uint8_t)((a & 0x0F) + 1));
+  // mirror the drum notes over USB-C (drops when not enumerated; SOF gate
+  // stops the core's TX spin when the bus half-dies, see usb_sof.h)
+  if (usb_sof_alive()) {
+    if ((a & 0xF0) == 0x90)      usbMIDI.sendNoteOn(b, c, (uint8_t)((a & 0x0F) + 1));
+    else if ((a & 0xF0) == 0x80) usbMIDI.sendNoteOff(b, c, (uint8_t)((a & 0x0F) + 1));
+  }
 #endif
 }
 static void note_out_fire(uint8_t pf, uint8_t pe) {
@@ -190,6 +239,8 @@ static void clock_sample(uint32_t now_us) {
   const uint8_t save_f = PORTF;
   PORTF = 0x0F;                             // selects parked: PB3 = clock line
   delayMicroseconds(15);
+  // PB3 is exempt from the USB-build clamp (actively driven, clean in every
+  // probe), so the raw read stays correct in all builds.
   const uint8_t raw = (uint8_t)((PINB >> 3) & 1);
   PORTF = save_f;
   if (raw && !s_clk_raw_prev && !midi_clock_live()) clk_queue_edge();
@@ -254,19 +305,28 @@ static void midi_poll(uint32_t now_us) {
   // lines, SysEx feeds the firmware-switch matcher (via the chunk handler).
   while (usbMIDI.read()) {
     const uint8_t t = usbMIDI.getType();
+    if (g_settings.clock_source != CLK_SRC_MIDI) continue;  // INTERNAL: ignore MIDI sync
     if (t == 0xF8) midi_clock_edge(now_us);
-    else if (t == 0xFA || t == 0xFB) s_midi_run = 1;
+    else if (t == 0xFA || t == 0xFB) { s_midi_run = 1; s_last_f8_ms = millis(); }
     else if (t == 0xFC) s_midi_run = 0;
   }
 #endif
   while (Serial1.available()) {
     const uint8_t b = (uint8_t)Serial1.read();
     if (b >= 0xF8) {                        // real-time: legal anywhere
-      if (b == 0xF8) midi_clock_edge(now_us);
-      else if (b == 0xFA || b == 0xFB) s_midi_run = 1;
-      else if (b == 0xFC) s_midi_run = 0;
+      // Shared config: in INTERNAL clock mode the emulator ignores MIDI sync
+      // entirely, exactly like SuperOS (the TEMPO knob / DIN jack rules).
+      if (g_settings.clock_source == CLK_SRC_MIDI) {
+        if (b == 0xF8) midi_clock_edge(now_us);
+        else if (b == 0xFA || b == 0xFB) { s_midi_run = 1; s_last_f8_ms = millis(); }
+        else if (b == 0xFC) s_midi_run = 0;
+      }
       continue;
     }
+    // Shared SysEx master switch: off = every SysEx (ROM upload, firmware
+    // switch, version, bootloader entry) is ignored, same as SuperOS. The
+    // emu config menu (step 2) is the way back on.
+    if (!g_settings.sysex_enable) continue;
     // Mask-ROM upload (rom_store.h format). The receiver decodes straight
     // into s_rom, so a confirmed block start freezes the interpreter; a
     // failed or aborted transfer restores s_rom from the EEPROM copy.
@@ -294,6 +354,23 @@ static void midi_poll(uint32_t now_us) {
           combined_switch_firmware(FW_SUPEROS);
         }
       }
+      // F0 7D 4A F7 -> reboot into the resident SysEx bootloader, same
+      // contract as SuperOS's 0x4A: flush, park BOOT_MAGIC, jump. The
+      // bootloader honors GPIOR0 == 0xB7 and stays resident (bootload.c),
+      // so a firmware update needs no panel access from EITHER mode.
+      if (s_sx_on && s_sx_n >= 2 && s_sx[0] == 0x7D && s_sx[1] == 0x4A) {
+        patt_flush_blocking();
+        cli();
+#ifdef SUPEROS_USB_MIDI
+        UDIEN = 0;
+        UDCON |= (1 << DETACH);
+        _delay_ms(30);
+        USBCON = 0;
+        PLLCSR = 0;
+#endif
+        GPIOR0 = 0xB7;                 // BOOT_MAGIC, keep in sync with bootload.c
+        asm volatile("jmp 0x1F000");
+      }
       // F0 7D 34 F7 -> version request (same command SuperOS answers; the
       // suffix tells the editor the emulator side is running). Best-effort:
       // skipped if the TX FIFO lacks room, never blocks the interpreter.
@@ -311,7 +388,7 @@ static void midi_poll(uint32_t now_us) {
       if (s_sx_on && s_sx_n >= 2 && s_sx[0] == 0x7D && s_sx[1] == 0x36) {
         uint8_t st = 0;
         if (s_rom_valid)
-          st = (eeprom_read_byte(EE_ROM_MAGIC) == EE_ROM_MAGIC_VAL) ? 1 : 2;
+          st = (d650_st_read(EE_ROM_MAGIC) == EE_ROM_MAGIC_VAL) ? 1 : 2;
         if (Serial1.availableForWrite() >= 5) {
           Serial1.write((uint8_t)0xF0); Serial1.write((uint8_t)0x7D);
           Serial1.write((uint8_t)0x37); Serial1.write(st);
@@ -334,12 +411,34 @@ static bool     s_pending = false;
 static uint16_t s_ee_cursor = 0;
 static uint32_t s_quiet_ms = 0, s_ui_ms = 0;
 
+#ifdef SUPEROS_FRAM
+// FRAM sweeper: compare one 64-byte chunk per pass in a single bus transaction
+// (~0.7 ms) and rewrite the whole chunk on any difference (no wear budget to
+// conserve, no write-completion wait). The EEPROM variant below must stay
+// byte-at-a-time to hide its 3.3 ms hardware byte programs.
 static bool patt_save_step() {
-  if (!eeprom_is_ready()) return false;
+  uint8_t tmp[64];
+  bool wrote = false;
+  if (s_ee_cursor < D650_EXT_BYTES) {
+    const uint16_t rem = (uint16_t)(D650_EXT_BYTES - s_ee_cursor);
+    const uint16_t n = rem < 64 ? rem : 64;
+    d650_st_read_block(tmp, EE_EMU_PATT + s_ee_cursor, n);
+    if (memcmp(tmp, &H.ext[s_ee_cursor], n) != 0) {
+      d650_st_write_block(&H.ext[s_ee_cursor], EE_EMU_PATT + s_ee_cursor, n);
+      wrote = true;
+    }
+    s_ee_cursor = (uint16_t)(s_ee_cursor + n);
+  }
+  if (s_ee_cursor >= D650_EXT_BYTES) { s_ee_cursor = 0; s_pending = false; }
+  return wrote;
+}
+#else
+static bool patt_save_step() {
+  if (!d650_st_ready()) return false;
   uint8_t scanned = 0;
   while (s_ee_cursor < D650_EXT_BYTES && scanned < 64) {
     const uint8_t want = H.ext[s_ee_cursor];
-    if (eeprom_read_byte(EE_EMU_PATT + s_ee_cursor) != want) {
+    if (d650_st_read(EE_EMU_PATT + s_ee_cursor) != want) {
       eeprom_write_byte(EE_EMU_PATT + s_ee_cursor, want);
       s_ee_cursor++;
       return true;
@@ -349,24 +448,36 @@ static bool patt_save_step() {
   if (s_ee_cursor >= D650_EXT_BYTES) { s_ee_cursor = 0; s_pending = false; }
   return false;
 }
+#endif
 static void patt_flush_blocking() {         // worst case ~3.4 s (full store)
   if (d650_dirty(&H)) { d650_clear_dirty(&H); s_pending = true; s_ee_cursor = 0; }
   while (s_pending) { wdt_reset(); patt_save_step(); }
 }
 
-// Seed the whole uPD444 store to the empty state (all-zero nibbles). Blocking,
-// ~3.4 s worst case on a flash-erased store, but eeprom_update_byte skips bytes
-// that already match, so a clean store costs only reads. Runs once, the first
-// boot after the store is (re)initialized. H.ext is already zero from d650_init.
+// Seed the whole uPD444 store to the empty state (all-zero nibbles). On
+// EEPROM: blocking, ~3.4 s worst case on a flash-erased store, but
+// eeprom_update_byte skips bytes that already match, so a clean store costs
+// only reads. On FRAM: 64-byte block writes, ~30 ms total. Runs once, the
+// first boot after the store is (re)initialized. H.ext is already zero from
+// d650_init.
 static void patt_seed_blocking() {
+#ifdef SUPEROS_FRAM
+  uint8_t z[64];
+  memset(z, 0, sizeof(z));
+  for (uint16_t i = 0; i < D650_EXT_BYTES; i += 64) {
+    d650_st_write_block(z, EE_EMU_PATT + i, 64);
+    wdt_reset();
+  }
+#else
   for (uint16_t i = 0; i < D650_EXT_BYTES; ++i) {
-    eeprom_update_byte(EE_EMU_PATT + i, 0);
+    d650_st_write(EE_EMU_PATT + i, 0);
     if ((i & 0x3F) == 0) wdt_reset();
   }
+#endif
 }
 
 static void patt_load() {
-  if (eeprom_read_byte(EE_EMU_MAGIC) != EE_EMU_MAGIC_VAL) {
+  if (d650_st_read(EE_EMU_MAGIC) != EE_EMU_MAGIC_VAL) {
     // Fresh or migrated store: write the empty state NOW, magic LAST, so a power
     // loss mid-seed leaves the magic virgin and the seed simply repeats. The old
     // code deferred this via s_pending, but upload-wait mode never runs the
@@ -374,10 +485,10 @@ static void patt_load() {
     // pattern filled) while the magic already claimed "initialized" — the
     // ROM-upload "all patterns filled" bug. Seeding synchronously fixes it.
     patt_seed_blocking();
-    eeprom_update_byte(EE_EMU_MAGIC, EE_EMU_MAGIC_VAL);
+    d650_st_write(EE_EMU_MAGIC, EE_EMU_MAGIC_VAL);
     return;                                 // H.ext already zeroed by d650_init
   }
-  eeprom_read_block(H.ext, EE_EMU_PATT, D650_EXT_BYTES);
+  d650_st_read_block(H.ext, EE_EMU_PATT, D650_EXT_BYTES);
 }
 
 // ---------------------------------------------------------------------------
@@ -397,16 +508,43 @@ static inline void db_push(uint8_t i, uint8_t bit) {
 }
 static void poll_matrix() {
   const uint8_t save_f = PORTF;             // emulated PG/PH state
+#ifdef SUPEROS_USB_MIDI
+  // PA-line hold while the USB engine runs (cable in): the injection pins
+  // socket PA0-2 phantom-HIGH, so those inputs are HELD at the last values
+  // read with the engine parked (same scheme as the SuperOS loop). Plugging
+  // USB-C must never press a key or start the ROM's transport. The PB step
+  // keys and the clock sampler are measured-clean and stay live.
+  static uint8_t held_va[4], held_st = 0;
+  const uint8_t usb_on = (uint8_t)(!(UDCON & _BV(DETACH)));
+#endif
   PORTF = 0x0F;
   delayMicroseconds(40);
+#ifdef SUPEROS_USB_SCAN_FREEZE
+  uint8_t v = hw::ClampedSnapshot();
+#else
   uint8_t v = PINB;
+#endif
+#ifdef SUPEROS_USB_MIDI
+  if (usb_on) v = (uint8_t)((held_st & 0x07) | (v & 0x08));
+  else        held_st = (uint8_t)(v & 0x0F);
+#endif
   for (uint8_t j = 0; j < 4; ++j) db_push(32 + j, (v >> j) & 1);
   for (uint8_t s = 0; s < 4; ++s) {
     PORTF = (uint8_t)(0x0F & ~(1 << s));
+#ifdef SUPEROS_USB_SCAN_FREEZE
+    delayMicroseconds(85);
+    const uint8_t vb = hw::ClampedSnapshot(); // both nibbles, one snapshot
+    uint8_t va = vb;
+#else
     delayMicroseconds(15);
     const uint8_t vb = PINB;                // PB nibble: step keys
     delayMicroseconds(70);                  // PA residual decayed (+85 total)
-    const uint8_t va = PINB;                // PA nibble: rotaries/buttons
+    uint8_t va = PINB;                      // PA nibble: rotaries/buttons
+#endif
+#ifdef SUPEROS_USB_MIDI
+    if (usb_on) va = held_va[s];
+    else        held_va[s] = (uint8_t)(va & 0x0F);
+#endif
     for (uint8_t j = 0; j < 4; ++j) {
       db_push((uint8_t)(s * 4 + j), (vb >> (4 + j)) & 1);
       db_push((uint8_t)(16 + s * 4 + j), (va >> j) & 1);
@@ -423,39 +561,94 @@ static void poll_matrix() {
 // The step-9 LED blinks = the D650C is the running firmware (SuperOS's menu
 // shows it solid, same convention as the 303).
 // ---------------------------------------------------------------------------
-static bool    s_menu = false;
+static uint8_t s_menu = 0;                  // 0 closed, 1 config page, 2 MIDI channel
 static bool    s_menu_hold = false;         // exit chord still down: mask it
-static uint8_t s_menu_prev = 0;             // bit0 FN, bit1 CLEAR, bit2 step9
+static uint8_t s_menu_prev = 0;             // bit0 FN, bit1 CLEAR, bit2 TAP
+static uint16_t s_menu_step_prev = 0;       // step-key edge tracker (menu only)
+static bool    s_set_dirty = false;         // menu-edited settings await a save
 
+// One column of the menu frame per call, cycled by time (~2 ms per column, so
+// the whole frame refreshes at ~120 Hz). Bit n of `f` = step LED n, exactly
+// like SuperOS's frames; the mapping matches hw::LightCell.
+static void menu_display() {
+  const bool blink = (millis() >> 8) & 1;
+  uint16_t f;
+  if (s_menu == 2) {                        // channel submenu: selected blinks
+    f = blink ? (g_settings.midi_channel ? (uint16_t)1 << (g_settings.midi_channel - 1)
+                                         : (uint16_t)0xFFFF)   // omni = all blink
+              : 0;
+  } else {                                  // config page, SuperOS's layout
+    f = (uint16_t)((1u << 0) | (1u << 9));  // step 1 = channel submenu, 10 = save
+    if (!g_settings.sysex_enable)                    f |= 1u << 1;  // lit = SysEx OFF
+    if (g_settings.out_mode == OUT_MODE_THRU)        f |= 1u << 2;
+    if (g_settings.clock_source == CLK_SRC_INTERNAL) f |= 1u << 7;
+    if (blink) f |= 1u << 8;                // step 9 BLINKS = D650C is running
+  }
+  const uint8_t col  = (uint8_t)((micros() >> 11) & 3);
+  const uint8_t rows = (uint8_t)((f >> (col * 4)) & 0x0F);
+  PORTF = (uint8_t)((rows << 4) | (0x0F & (uint8_t)~(1 << col)));
+}
+
+static void menu_close() {
+  s_menu = 0;
+  s_menu_hold = true;                       // mask the chord until released
+  PORTF = (uint8_t)((H.lat_g << 4) | (H.lat_h & 0x0F));  // restore ROM's LEDs
+  if (s_set_dirty) {                        // ROM is frozen: safe to block
+    combined_settings_save();
+    s_set_dirty = false;
+  }
+}
+
+// Config menu, SAME structure and layout as SuperOS's (main.cpp): FUNCTION +
+// CLEAR opens; FUNCTION exits outright; CLEAR backs out one level; step 1 =
+// the MIDI channel submenu, step 2 = SysEx link, step 3 = OUT/THRU, step 8 =
+// clock source, step 9 = boot SuperOS, step 10 = save. The settings are the
+// SHARED g_settings (flash block store), so both firmwares read and write the
+// same MIDI channel / clock source / SysEx switch. The ROM is frozen while
+// the menu is up.
 static void menu_service() {
   const uint8_t fn  = s_db[29] ? 1 : 0;     // FUNCTION
   const uint8_t cl  = s_db[28] ? 1 : 0;     // CLEAR
-  const uint8_t st9 = s_db[8]  ? 1 : 0;     // step 9 = "G#"
   const uint8_t tap = s_db[33] ? 1 : 0;
   const uint8_t fn_r  = fn  && !(s_menu_prev & 1);
   const uint8_t cl_r  = cl  && !(s_menu_prev & 2);
-  const uint8_t st9_r = st9 && !(s_menu_prev & 4);
-  s_menu_prev = (uint8_t)(fn | (cl << 1) | (st9 << 2));
+  const uint8_t tap_r = tap && !(s_menu_prev & 4);
+  s_menu_prev = (uint8_t)(fn | (cl << 1) | (tap << 2));
+
+  uint16_t steps = 0;
+  for (uint8_t i = 0; i < 16; ++i) if (s_db[i]) steps |= (uint16_t)1 << i;
+  const uint16_t st_r = (uint16_t)(steps & ~s_menu_step_prev);
+  s_menu_step_prev = steps;
 
   if (!s_menu) {
     if (fn && cl_r && !tap) {
-      s_menu = true;
+      s_menu = 1;
       for (uint8_t i = 0; i < D650_IN_COUNT; ++i) H.in[i] = 0;
     }
     return;
   }
-  if (cl_r || fn_r) {                       // exit: restore the ROM's LED state
-    s_menu = false;
-    s_menu_hold = true;                     // mask the chord until released
-    PORTF = (uint8_t)((H.lat_g << 4) | (H.lat_h & 0x0F));
+  if (fn_r) { menu_close(); return; }       // FUNCTION: all the way out
+  if (cl_r) {                               // CLEAR: back one level
+    if (s_menu == 2) s_menu = 1; else menu_close();
     return;
   }
-  if (st9_r) {                              // G#: boot SuperOS
-    patt_flush_blocking();
-    combined_switch_firmware(FW_SUPEROS);   // does not return
+
+  if (s_menu == 1) {
+    if (st_r & (1u << 0)) { s_menu = 2; return; }                       // channel submenu
+    if (st_r & (1u << 1)) { g_settings.sysex_enable ^= 1; s_set_dirty = true; }
+    if (st_r & (1u << 2)) { g_settings.out_mode     ^= 1; s_set_dirty = true; }
+    if (st_r & (1u << 7)) { g_settings.clock_source ^= 1; s_set_dirty = true; }
+    if (st_r & (1u << 9)) { combined_settings_save(); s_set_dirty = false; }  // step 10
+    if (st_r & (1u << 8)) {                                             // step 9: SuperOS
+      if (s_set_dirty) combined_settings_save();
+      patt_flush_blocking();
+      combined_switch_firmware(FW_SUPEROS);   // does not return
+    }
+  } else {                                  // channel submenu
+    for (uint8_t b = 0; b < 16; ++b)
+      if (st_r & ((uint16_t)1 << b)) { g_settings.midi_channel = (uint8_t)(b + 1); s_set_dirty = true; }
+    if (tap_r) { g_settings.midi_channel = 0; s_set_dirty = true; }     // omni
   }
-  // menu display: blinking step-9 LED (row 2 select low, PG0 high)
-  PORTF = ((millis() >> 8) & 1) ? (uint8_t)((0x0F & ~(1 << 2)) | 0x10) : 0x0F;
 }
 
 static void feed_inputs() {
@@ -468,6 +661,11 @@ static void feed_inputs() {
     H.in[i] = held;
   }
   if (edge) s_ui_ms = millis();
+  // Same master-vanished rule as SuperOS (main.cpp): a latched transport
+  // with no clock inside the liveness window means the Stop can never
+  // arrive (USB-C pulled mid-run); the Start branches above refresh
+  // s_last_f8_ms so a fresh Start's first clocks get the full window.
+  if (s_midi_run && !midi_clock_live()) s_midi_run = 0;
   if (s_midi_run) H.in[D650_IN_RUN] = 1;    // MIDI transport ORs the panel FF
   // A CLEAR/FUNCTION press that exited the menu must never reach the ROM
   // (CLEAR clears patterns, FUNCTION shifts): mask both until released. All
@@ -545,6 +743,7 @@ void emu_setup() {
   }
 #endif
   if (!s_rom_valid) memset(s_rom, 0, sizeof s_rom);
+  combined_settings_load();                 // shared g_settings from the flash store
   d650_drivers drv = { hook_port, nullptr, emu_read_clock };
   d650_init(&H, s_rom, &drv);
   patt_load();
@@ -569,7 +768,7 @@ void emu_loop() {
       poll_matrix();
       menu_service();                       // step 9 inside = boot SuperOS
     }
-    if (!s_menu) romwait_display();         // menu_service draws while open
+    if (s_menu) menu_display(); else romwait_display();
     return;
   }
 
@@ -595,6 +794,7 @@ void emu_loop() {
   if (s_menu) {                             // ROM frozen while the menu is up
     g_last_us = now;                        // no cycle backlog builds
     g_budget_q16 = 0;
+    menu_display();                         // multiplex the menu frame
     note_out_service();
     if (s_pending) patt_save_step();        // menu time = ideal save time
     return;
@@ -636,6 +836,9 @@ void emu_loop() {
     if (chunk > CLK_SAMPLE_CYC) chunk = CLK_SAMPLE_CYC;
     const uint32_t ran = d650_run(&H, chunk);
     spent += ran;
+#ifdef D650_CYCLE_PROBE
+    cycle_probe(ran);
+#endif
     s_int_due_q8 -= (int32_t)(ran << 8);
     const uint32_t t = micros();
     clock_sample(t);                        // fixed ~1.4 kHz tempo-line sampling
@@ -647,6 +850,9 @@ void emu_loop() {
   }
 
   note_out_service();
+#ifdef SUPEROS_USB_MIDI
+  usb_vbus_gate();   // engine runs only while a USB-C cable is present
+#endif
 
   // deferred persistence: quiet-gated, non-blocking
   const uint32_t ms_now = millis();

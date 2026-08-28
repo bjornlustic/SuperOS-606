@@ -6,10 +6,17 @@
 // Writes go through the boot-section SPM service (flash_store.h). The service
 // is installed once per board via service-install.syx (env:flash-service); if
 // it is absent, everything still runs — patterns just don't survive power-off.
+//
+// SUPEROS_FRAM builds (SuperOS-303 CPU board v1.2FINAL in the 606's D650C
+// socket) swap the backend for the CY15B104Q SPI FRAM (fram_eeprom.h): same
+// block-id map and API, no SPM service, saves never halt the CPU.
 #pragma once
 #include <Arduino.h>
 #include "flash_store.h"
 #include "flash_eeprom.h"
+#ifdef SUPEROS_FRAM
+#include "fram_eeprom.h"
+#endif
 #include "pattern.h"
 #include "engine.h"
 #include "settings.h"
@@ -22,7 +29,10 @@ static constexpr uint8_t FB_SETTINGS     = FB_TRACK_BASE + NUM_TRACKS; // 40
 // FB_SETTINGS payload: magic, midi_channel, clock_source, out_mode (see
 // settings.h). The magic gates a blank/older block so a fresh device falls back
 // to the struct defaults instead of garbage.
-static constexpr uint8_t FB_SETTINGS_LEN  = 4;
+// 5 as of 2026-08-27 (+sysex_enable). Older 4-byte records fail the length
+// check in load_settings and fall back to defaults, the same clean
+// invalidation the pattern format uses; settings just need one re-save.
+static constexpr uint8_t FB_SETTINGS_LEN  = 5;
 static constexpr uint8_t SETTINGS_MAGIC   = 0x96;
 
 // Page hooks: program via the boot SPM service, read via far program-memory reads.
@@ -34,14 +44,37 @@ inline void fe_dev_read(uint16_t abs_page, uint8_t *buf) {
   for (uint16_t i = 0; i < FE_PAGE; ++i) buf[i] = pgm_read_byte_far(a + i);
 }
 
-FlashEeprom g_flash;
+// Store backend: the wear-leveled internal-flash arena by default, or the
+// CY15B104Q SPI FRAM on the 303 CPU board (-DSUPEROS_FRAM). Same block-id map
+// and API either way; the FRAM ignores the page hooks.
+#ifdef SUPEROS_FRAM
+typedef FramEeprom PersistStore;
+#else
+typedef FlashEeprom PersistStore;
+#endif
+PersistStore g_flash;
 static bool g_flash_ok = false;
 
+// Why the store is (not) usable, for the 0x46 store probe. A dead store is
+// invisible from outside: the RAM pattern cache answers every read-back, so
+// pushes look like they persisted until a reboot throws the cache away
+// (claim-029). These are the three states a host cannot otherwise tell apart.
+static constexpr uint8_t STORE_OK          = 0;
+static constexpr uint8_t STORE_NO_SERVICE  = 1;   // SPM service not installed
+static constexpr uint8_t STORE_MOUNT_FAIL  = 2;   // service present, arena unmountable
+static constexpr uint8_t STORE_UNMOUNTED   = 3;   // flash_persist_begin never ran
+static uint8_t g_store_state     = STORE_UNMOUNTED;
+static uint8_t g_last_write_fail = 0;   // pattern writes rejected since boot
+
 // Mount the arena (formats if blank). False if the SPM service is missing —
-// the app then runs RAM-only.
+// the app then runs RAM-only. The FRAM backend has no service to check and
+// never fails to mount.
 inline bool flash_persist_begin() {
-  if (!flash_service_present()) return false;
-  g_flash_ok = g_flash.begin(fe_dev_program, fe_dev_read);
+#ifndef SUPEROS_FRAM
+  if (!flash_service_present()) { g_store_state = STORE_NO_SERVICE; return false; }
+#endif
+  g_flash_ok   = g_flash.begin(fe_dev_program, fe_dev_read);
+  g_store_state = g_flash_ok ? STORE_OK : STORE_MOUNT_FAIL;
   return g_flash_ok;
 }
 
@@ -59,10 +92,21 @@ inline bool flash_pat_read(uint8_t idx, Pattern &out) {
   return true;
 }
 inline bool flash_pat_write(uint8_t idx, const Pattern &in) {
-  if (!g_flash_ok) return false;
+  if (!g_flash_ok) { if (g_last_write_fail < 0xFF) ++g_last_write_fail; return false; }
   uint8_t buf[FE_MAX_PAYLOAD];
   serialize_pattern(in, buf);
-  return g_flash.write(FB_PATTERN_BASE + idx, buf, PATTERN_BYTES);
+  const bool ok = g_flash.write(FB_PATTERN_BASE + idx, buf, PATTERN_BYTES);
+  if (!ok && g_last_write_fail < 0xFF) ++g_last_write_fail;
+  return ok;
+}
+
+// Raw stored payload length for a pattern block, for the 0x46 probe: 0 means
+// never written or rejected, PATTERN_BYTES means loadable. Reads the record
+// only; no side effects.
+inline uint8_t flash_pat_stored_len(uint8_t idx) {
+  if (!g_flash_ok) return 0;
+  uint8_t buf[FE_MAX_PAYLOAD];
+  return g_flash.read(FB_PATTERN_BASE + idx, buf, sizeof(buf));
 }
 
 // Register the pattern hooks and load tracks. Patterns are loaded lazily by the
@@ -87,6 +131,7 @@ inline void load_settings(Settings &s) {
     s.midi_channel = buf[1];
     s.clock_source = buf[2];
     s.out_mode     = buf[3];
+    s.sysex_enable = buf[4];
     s.sanitize();
   }
 }
@@ -95,7 +140,7 @@ inline void load_settings(Settings &s) {
 inline void save_settings(const Settings &s) {
   if (!g_flash_ok) return;
   const uint8_t buf[FB_SETTINGS_LEN] = {
-    SETTINGS_MAGIC, s.midi_channel, s.clock_source, s.out_mode };
+    SETTINGS_MAGIC, s.midi_channel, s.clock_source, s.out_mode, s.sysex_enable };
   g_flash.write(FB_SETTINGS, buf, FB_SETTINGS_LEN);
 }
 

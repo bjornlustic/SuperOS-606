@@ -82,8 +82,59 @@ struct Pattern {
   // Absolute-step accessors (s = 0..MAX_STEPS-1).
   bool step_get(uint8_t inst, uint8_t s) const { return (steps[inst][s >> 4] >> (s & 15)) & 1; }
   void step_set(uint8_t inst, uint8_t s) { steps[inst][s >> 4] |=  (uint16_t)1 << (s & 15); }
-  void step_clr(uint8_t inst, uint8_t s) { steps[inst][s >> 4] &= ~((uint16_t)1 << (s & 15)); }
-  void step_tog(uint8_t inst, uint8_t s) { steps[inst][s >> 4] ^=  (uint16_t)1 << (s & 15); }
+  // CLEARING A HIT ALSO FREES ITS ATTRIBUTE SLOTS (claim-056). A ratchet count
+  // or a probability bound to a step with no hit under it is unplayable state,
+  // and with only 16 ratchet slots a stranded slot is not untidy, it is
+  // capacity the pattern can never get back: the host test had one travelling
+  // hit consume all 16. This lives in step_clr rather than in its two callers
+  // (Engine::ClearStep, handle_set_step) so no third caller can reintroduce it.
+  void step_clr(uint8_t inst, uint8_t s) {
+    steps[inst][s >> 4] &= ~((uint16_t)1 << (s & 15));
+    ratchet_set(inst, s, 0);
+    prob_set(inst, s, 0);
+  }
+  // Routed through set/clr rather than XORing the bit, so a toggle that turns a
+  // hit OFF frees its attributes exactly like an explicit clear does.
+  void step_tog(uint8_t inst, uint8_t s) {
+    if (step_get(inst, s)) step_clr(inst, s); else step_set(inst, s);
+  }
+
+  // How a permutation moved the 16 bits of one section, so the attribute slots
+  // can be moved the same way. The values are the inverse of what they look
+  // like for the rotations, and that is not a mistake: RotateInst(right) does
+  // `v >> 1`, which carries the bit at local index i DOWN to i-1.
+  enum PermuteMode : uint8_t {
+    PERMUTE_ROTATE_RIGHT = 0,   // i -> i-1 (mod 16)
+    PERMUTE_ROTATE_LEFT  = 1,   // i -> i+1 (mod 16)
+    PERMUTE_REVERSE      = 2,   // i -> 15-i
+  };
+  static uint8_t permute_local(uint8_t i, uint8_t mode) {
+    if (mode == PERMUTE_ROTATE_RIGHT) return (uint8_t)((i + 15) & 15);
+    if (mode == PERMUTE_ROTATE_LEFT)  return (uint8_t)((i + 1) & 15);
+    return (uint8_t)(15 - i);
+  }
+  // Move every ratchet and probability slot bound to (inst, section sec) by the
+  // same permutation just applied to steps[inst][sec] (claim-056; A808's
+  // claim-042 and A303's claim-073 are the same invariant on their machines).
+  //
+  // The filter is the whole point and it is why this cannot be a memmove: the
+  // slot tables are keyed by ABSOLUTE step across all 8 instruments, while a
+  // permutation touches ONE instrument in ONE section. So a slot moves only
+  // when its instrument matches AND its step falls in this section, and it
+  // moves by rewriting its index in place. Nothing is allocated or freed, so
+  // this cannot exhaust the table however many times it runs.
+  void permute_attrs(uint8_t inst, uint8_t sec, uint8_t mode) {
+    if (inst >= NUM_INSTRUMENTS || sec >= NUM_SECTIONS) return;
+    const uint8_t base = (uint8_t)(sec << 4);
+    for (uint8_t k = 0; k < RATCHET_SLOTS; ++k) {
+      if (rstep[k] == 0xFF || (rval[k] >> 4) != inst || (rstep[k] >> 4) != sec) continue;
+      rstep[k] = (uint8_t)(base | permute_local((uint8_t)(rstep[k] & 15), mode));
+    }
+    for (uint8_t k = 0; k < PROB_SLOTS; ++k) {
+      if (pstep[k] == 0xFF || (pval[k] >> 4) != inst || (pstep[k] >> 4) != sec) continue;
+      pstep[k] = (uint8_t)(base | permute_local((uint8_t)(pstep[k] & 15), mode));
+    }
+  }
   // Ratchet slots. get returns the extra-hit count (0 = none = single hit,
   // 1..3 = 2x/3x/4x); set with v = 0 frees the slot. set returns false only
   // when the table is full (16 slots).
@@ -121,7 +172,17 @@ struct Pattern {
       if (pstep[k] == s && (pval[k] >> 4) == inst) return (uint8_t)(pval[k] & 15);
     return 0;
   }
+  // v is a chance in 16ths, 1..15; 0 frees the slot, which is "always plays".
+  //
+  // CLAMPED, because the value shares a byte with the instrument index and an
+  // out-of-range chance does not overflow harmlessly: v = 16 makes
+  // (inst << 4) | v read back as instrument inst+1 with chance 0, so the slot
+  // silently moves to another voice, does nothing, and is still occupied. The
+  // panel tool masks its own input, deserialize_pattern rejects a bad slot on
+  // load, and this closes the same hole for every other caller.
   bool prob_set(uint8_t inst, uint8_t s, uint8_t v) {
+    if (v > 15) v = 15;
+    if (inst >= NUM_INSTRUMENTS) return false;
     uint8_t free_k = 0xFF;
     for (uint8_t k = 0; k < PROB_SLOTS; ++k) {
       if (pstep[k] == s && (pval[k] >> 4) == inst) {
@@ -139,6 +200,36 @@ struct Pattern {
   void prob_clear_inst(uint8_t inst) {
     for (uint8_t k = 0; k < PROB_SLOTS; ++k)
       if (pstep[k] != 0xFF && (pval[k] >> 4) == inst) pstep[k] = 0xFF;
+  }
+
+  // Free every attribute slot bound to one instrument's one 16-step section.
+  //
+  // This is the REGENERATION case, and it is not the case permute_attrs
+  // handles. A permutation MOVES hits, so the attributes move with them; a
+  // randomize OVERWRITES the section's bits wholesale, so there is no "the hit
+  // this was attached to" left to follow. Whatever is on the far side of a
+  // randomize is a new lane, and the old slots describe hits that are gone.
+  //
+  // Clearing ALL of the section's slots rather than only those whose step went
+  // OFF is deliberate, and it is the difference between an edit that is
+  // reproducible and one that is not. Under an only-the-off rule the surviving
+  // attributes are whichever steps the bit stream happened to leave on, so the
+  // result depends on the pattern's PRIOR state, and the same 0x2E message
+  // produces different patterns on two machines that started differently.
+  // claim-014's ruling on this very opcode -- an edit must be a total function
+  // of its own payload -- is what settles it, and it settles the panel path the
+  // same way for the same reason.
+  //
+  // Section-scoped, not instrument-scoped, because the panel randomizes ONE
+  // section and clearing the other three would destroy attributes on bits it
+  // never touched.
+  void attrs_clear_section(uint8_t inst, uint8_t sec) {
+    for (uint8_t k = 0; k < RATCHET_SLOTS; ++k)
+      if (rstep[k] != 0xFF && (rval[k] >> 4) == inst && (rstep[k] >> 4) == sec)
+        rstep[k] = 0xFF;
+    for (uint8_t k = 0; k < PROB_SLOTS; ++k)
+      if (pstep[k] != 0xFF && (pval[k] >> 4) == inst && (pstep[k] >> 4) == sec)
+        pstep[k] = 0xFF;
   }
 };
 

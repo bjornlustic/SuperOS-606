@@ -12,6 +12,96 @@ def get_git_rev():
     return git_rev + suffix
 
 PAGE_SIZE = 256
+
+
+def arena_base(project_dir):
+    """The 606's real application ceiling, read from src/flash_store.h.
+
+    Parsed rather than hardcoded so it cannot drift from the firmware: this is
+    the same constant the running store uses to find its arena, so if one moves
+    they both move.
+
+    WHY NOT `flash_layout.report()` FROM SuperOS-USBC (CORE, f7e73f6)
+    -----------------------------------------------------------------
+    CORE is right that copying the arithmetic is how an off-by-one spreads, and
+    the fleet's shared helper should be the one place it lives. But NEITHER of
+    its two ceilings is the 606's, and the failure is not small. Measured on
+    combined-rom-usb-4mhz at 0x0CBA5 (2026-08-26):
+
+        hosts_staging=True    2906 bytes free   ceiling 0x0D700
+        hosts_staging=False  74842 bytes free   ceiling 0x1F000
+        the 606's truth       5210 bytes free   ceiling 0x0E000
+
+    `hosts_staging=False` reads "the app may run up to the boot section", which
+    is true on a machine whose flash arena is NOT inside the application
+    region. On the 606 the pattern arena is 0x0E000..0x1E000 (64 KB, right
+    through the middle), so that branch reports 69632 bytes of headroom that
+    are the pattern store. A build trusting it would overrun into the arena and
+    the symptom would be corrupted patterns, not a link error.
+
+    Reported to CORE; the fix belongs in the shared file (a third case, or an
+    explicit ceiling argument), not in a fifth copy of the constants here.
+    Until then this repo uses its OWN constant, which is the one thing that
+    cannot be wrong about this machine.
+    """
+    path = os.path.join(project_dir, "src", "flash_store.h")
+    with open(path) as fh:
+        for line in fh:
+            if "FLASH_ARENA_BASE" in line and "=" in line:
+                return int(line.split("=")[1].split(";")[0].strip().rstrip("UL"), 0)
+    raise RuntimeError("makesyx: FLASH_ARENA_BASE not found in src/flash_store.h")
+
+
+def check_headroom(app, project_dir, label):
+    """REPORT the true headroom, and REFUSE an image that crosses the arena.
+
+    Two jobs, deliberately both here (CORE/A808, 2026-08-26): reporting on
+    every build is what tells you the budget BEFORE you spend it, and refusing
+    at the choke is what stops a broken image being flashed. makesyx is both
+    the compile step and the .syx choke on this machine, so it does both.
+
+    PlatformIO's `Flash: N%` divides by the 128 KB PART. On this build that is
+    39.8% and implies ~78 KB spare, against 5210 bytes of truth: wrong by a
+    factor of 15 on the margin, in the optimistic direction.
+    """
+    ceiling = arena_base(project_dir)
+    segs = [(s, e - 1) for s, e in app.segments()]
+    # The highest segment ending at or below the ceiling. A straddling segment
+    # counts, because it has already overrun and calling it healthy would be
+    # the whole defect. free = ceiling - (top + 1); using ceiling - top counts
+    # the top byte itself as free (CORE's off-by-one, f7e73f6).
+    tops = [e for s, e in segs if s <= ceiling]
+    top = max(tops) if tops else 0
+    used = top + 1
+    free = ceiling - used
+    print("makesyx: %s app ends at 0x%05X, ceiling 0x%05X (%d, the pattern "
+          "arena base): %d bytes of headroom"
+          % (label, top, ceiling, ceiling, free))
+    # Quote the toolchain's OWN basis (130048, the board's maximum_size: the
+    # part minus the 1 KB it reserves), not 0x20000. If this line disagreed
+    # with the `Flash: N%` line printed a moment earlier, a reader would have
+    # to work out which of the two tools to believe, and the answer would look
+    # arbitrary. It should reproduce their number exactly and then say why it
+    # is the wrong question.
+    print("makesyx:   PlatformIO says %.1f%% of %d, and that is the PART: it "
+          "does not know the arena is at 0x%05X"
+          % (100.0 * used / 130048, 130048, ceiling))
+    if free < 0:
+        sys.stderr.write(
+            "makesyx: FATAL: the app crosses 0x%05X and runs %d bytes into the "
+            "PATTERN ARENA.\n"
+            "makesyx:        Flashing this would write app pages over the "
+            "store. The symptom is\n"
+            "makesyx:        corrupted or vanishing patterns, not a link "
+            "error, so it would not\n"
+            "makesyx:        be obvious. Refusing.\n" % (ceiling, -free))
+        return False
+    if free < 512:
+        sys.stderr.write("makesyx: WARNING: under 512 bytes of real headroom "
+                         "(%d).\n" % free)
+    return True
+
+
 # Brick-safety bound for boot-section pages carried in the .syx (same rule as
 # make_service_syx.py): pages 0x1F0..0x1F3 hold the RUNNING bootloader — a
 # write there bricks the device with no ISP to recover. The SPM flash service
@@ -30,6 +120,8 @@ def make_syx(target, source, env):
     print(f"makesyx: {hex_path} -> {out_path}")
     from intelhex import IntelHex
     app = IntelHex(hex_path)
+    if not check_headroom(app, env["PROJECT_DIR"], env["PIOENV"]):
+        env.Exit(1)
     service_hex = os.path.join(env["PROJECT_DIR"], ".pio", "build",
                                "flash-service", "firmware.hex")
     with open(out_path, "wb") as f:
@@ -50,8 +142,22 @@ def make_syx(target, source, env):
             write_pages(svc, f, lo, hi)
             print("makesyx: bundled flash service (pages 0x%X..0x%X)" % (lo, hi))
         else:
-            print("makesyx: WARNING: flash-service hex missing, .syx has no "
-                  "SPM service (pio run -e flash-service first)")
+            # Not fatal -- an app-only .syx is legitimate when the service is
+            # known to be installed already. But flashing one onto a board that
+            # has no service leaves the store permanently dead, and that is
+            # invisible from the host: the RAM pattern cache answers every
+            # read-back, so pushes ack and look correct while nothing persists.
+            # That cost a session to find (claim-029), so say what it means.
+            sys.stderr.write(
+                "makesyx: WARNING: flash-service hex missing, this .syx has NO "
+                "SPM service.\n"
+                "makesyx:          Flashing it will not install one, and on a "
+                "board without it\n"
+                "makesyx:          PATTERNS AND SETTINGS WILL SILENTLY NOT "
+                "PERSIST (claim-029).\n"
+                "makesyx:          Run `pio run -e flash-service` first, or "
+                "check SysEx 0x46 after\n"
+                "makesyx:          flashing (store_state 1 = no service).\n")
         # cmd 0x02 = execute/jump-to-app
         f.write(bytes([0xF0, hex2sysex.MFR_ID, hex2sysex.CMD_EXECUTE, 0xF7]))
     print("makesyx: wrote %d bytes" % os.path.getsize(out_path))

@@ -16,6 +16,27 @@
 
 static constexpr uint16_t TRIG_PULSE_US = 1500;
 
+// How long the tempo-clock sense stays blanked AFTER a trigger pulse ends.
+// The pulse's falling edges (up to seven voice lines plus AC dropping at
+// once) couple into the gated PA status sense just like the rising edges do,
+// and the existing blanking only covered the pulse itself. A coupled dip on
+// the PA3 sense right after the pulse reads as low-high-high to the clock
+// debouncer, i.e. a fake rising edge and an extra engine tick. On short
+// scales (scale 2 is 3 ticks per step) two such edges re-fire the NEXT step
+// milliseconds after the real one -- heard as the first step double-
+// triggering, worst when it is accented (AC adds one more falling line and
+// accented downbeats stack the most voices). Bound covers the debouncer's
+// 3-sample window at the ~1.4 ms scan cadence.
+static constexpr uint16_t TRIG_BLANK_TAIL_US = 3000;
+
+// Longer blanking tail for the PA-sensed KEYS (RUN/TAP/CLEAR/FUNCTION/GROUP).
+// The clock's 3 ms tail is a compromise with tick latency; the keys have no
+// such constraint, and PA0 (RUN/CLEAR) recovers from the pulse's negative
+// charge injection the slowest of all the nets (floating, Ge-diode isolated,
+// weakest drive). The debouncer fires a release on two consecutive low
+// samples (~2.8 ms), so the tail must outlast the recovery with margin.
+static constexpr uint16_t TRIG_BLANK_KEY_TAIL_US = 6000;
+
 // MIDI-IN drum hits are gathered before firing. A DAW sends the notes of one
 // "chord" as separate Note Ons, but the 606 has a SINGLE shared common-trigger
 // edge and a SINGLE shared accent bus per hit. Firing one pulse per note raced
@@ -224,6 +245,7 @@ class Engine {
     arp_pos_   = 0;
     memset(poly_pos_, 0, sizeof(poly_pos_));  // polymeter rows start aligned
     rng_      ^= (uint32_t)micros() | 1u;   // stir the random-direction generator
+    swing_live_ = cur().swing & 15;         // fresh run starts on the pattern's swing
     if (track_play) {
       track_pos = 0;
       if (track[cur_track].len > 0) cur_pat = track[cur_track].pat[0];
@@ -287,6 +309,7 @@ class Engine {
       for (uint8_t i = INST_BD; i < NUM_INSTRUMENTS; ++i) digitalWrite(INSTRUMENT_PIN[i], LOW);
       digitalWrite(AC_PIN, LOW);       // accent off between steps
       pulse_on_ = false;
+      pulse_end_us_ = micros();        // starts the post-pulse clock blanking tail
       SetGroupLed(group_led_);   // restore the I/II indicator level on PE0/PE1
     }
     // Fire a gathered MIDI-IN hit once the chord has settled and the line is
@@ -371,10 +394,15 @@ class Engine {
   void SetSwing(uint8_t sw) { cur().swing = sw & 15; mark_pat_dirty(cur_pat); }
 
   // TRANSFORM tool: operate on the current section's 16 steps for one instrument.
+  // Both of these move the attribute slots with the hits (claim-056). A
+  // permutation that moves only the hit bits leaves every ratchet and
+  // probability pinned to the step index the hit has just left.
   void RotateInst(uint8_t inst, uint8_t sec, bool right) {
     uint16_t v = cur().steps[inst][sec];
     v = right ? (uint16_t)((v >> 1) | (v << 15)) : (uint16_t)((v << 1) | (v >> 15));
     cur().steps[inst][sec] = v;
+    cur().permute_attrs(inst, sec, right ? Pattern::PERMUTE_ROTATE_RIGHT
+                                         : Pattern::PERMUTE_ROTATE_LEFT);
     mark_pat_dirty(cur_pat);
   }
   void ReverseInst(uint8_t inst, uint8_t sec) {
@@ -382,6 +410,7 @@ class Engine {
     uint16_t r = 0;
     for (uint8_t i = 0; i < 16; ++i) if (v & (1u << i)) r |= (uint16_t)1 << (15 - i);
     cur().steps[inst][sec] = r;
+    cur().permute_attrs(inst, sec, Pattern::PERMUTE_REVERSE);
     mark_pat_dirty(cur_pat);
   }
   // Random fill / pattern generator: density 0 (sparse) .. 3 (dense), current section.
@@ -390,6 +419,9 @@ class Engine {
     uint16_t v = 0;
     for (uint8_t i = 0; i < 16; ++i) if (rng_u8() < thr[density & 3]) v |= (uint16_t)1 << i;
     cur().steps[inst][sec] = v;
+    // The section's bits are regenerated, so its old ratchet and probability
+    // slots describe hits that no longer exist. See attrs_clear_section.
+    cur().attrs_clear_section(inst, sec);
     mark_pat_dirty(cur_pat);
   }
 
@@ -505,6 +537,20 @@ class Engine {
   // so the tempo-clock sampling in main.cpp blanks itself while this is set.
   bool PulseActive() const { return pulse_on_; }
 
+  // True while the pulse OR its crosstalk tail should blank the tempo-clock
+  // sense: the falling edges at pulse end couple into PA3 exactly like the
+  // rising ones (see TRIG_BLANK_TAIL_US). Use this, not PulseActive, for
+  // clock-edge gating.
+  bool PulseGuardActive() const {
+    return pulse_on_ || (uint32_t)(micros() - pulse_end_us_) < TRIG_BLANK_TAIL_US;
+  }
+  // Same, with the longer key tail: gates the RUN/TAP/CLEAR/FUNCTION/GROUP
+  // debouncers so pulse crosstalk can never bounce the transport (the
+  // step-1-double-trigger mechanism) or fake a key edge.
+  bool PulseKeyGuardActive() const {
+    return pulse_on_ || (uint32_t)(micros() - pulse_end_us_) < TRIG_BLANK_KEY_TAIL_US;
+  }
+
  private:
   uint8_t  tick_         = 0;
   uint8_t  pos_          = 0;     // position counter 0..length-1 (direction-agnostic)
@@ -512,6 +558,7 @@ class Engine {
   bool     pp_back_      = false; // ping-pong: this cycle plays backward
   uint32_t rng_          = 0x606a55edUL;  // LCG state for random play direction
   uint8_t  active_scale_ = 0;
+  uint8_t  swing_live_   = 0;     // swing in force, latched per pair (see step_len_)
 
   uint8_t rng_u8() { rng_ = rng_ * 1664525UL + 1013904223UL; return (uint8_t)(rng_ >> 24); }
 
@@ -525,9 +572,19 @@ class Engine {
   // Ticks the current step lasts. SWING lengthens on-beat (even pos_) steps and
   // shortens off-beat (odd) ones by the same amount, pushing the off-beat later
   // while keeping each pair's total — and so the tempo — constant.
+  //
+  // Computed from swing_live_, NOT cache_.swing: the pair arithmetic only
+  // conserves ticks when BOTH halves of a pair use the same value. A live
+  // swing edit (the SCALE tool's step buttons) used to apply instantly, so
+  // the in-flight step's length was re-judged against a tick count filled
+  // under the old swing — the step truncated or stretched, and the bar phase
+  // shifted permanently off the beat (field bug 2026-08-27: "turning swing
+  // on/off makes the clock go out of time"). swing_live_ latches from the
+  // pattern at every ON-BEAT step start (advance_step), so an edit waits at
+  // most one pair and the phase can never move.
   uint8_t step_len_() const {
     const uint8_t base = SCALE_TICKS[active_scale_];
-    const uint8_t sw   = cache_.swing;   // cache holds the active pattern during play
+    const uint8_t sw   = swing_live_;
     if (!sw) return base;
     uint8_t d = (uint8_t)((uint16_t)base * sw / 32);
     if (pos_ & 1) return (uint8_t)(base > d + 1 ? base - d : 2);   // off-beat: shorter
@@ -535,6 +592,7 @@ class Engine {
   }
   bool     pulse_on_     = false;
   uint32_t pulse_t0_     = 0;
+  uint32_t pulse_end_us_ = 0;     // micros() when the last pulse ended (blanking tail)
   uint8_t  pulse_mask_   = 0;     // voices driven by the in-flight pulse (merged)
   bool     pulse_accent_ = false; // accent for the in-flight pulse (OR of all voices)
   uint8_t  gather_mask_   = 0;    // MIDI-IN voices accumulating for the next pulse
@@ -605,6 +663,9 @@ class Engine {
       if (play_dir == DIR_PP) pp_back_ = !pp_back_;   // bounce each cycle
     }
     len = eff_len_();                                 // pattern may have changed
+    // Latch the live swing at every on-beat (even pos_) step start: the only
+    // moment a swing change cannot break the pair's tick total (see step_len_).
+    if (!(pos_ & 1)) swing_live_ = cur().swing & 15;
     const uint8_t p = pos_ >= len ? (uint8_t)(len - 1) : pos_;
 
     // 2. Map the musical position to the sounding step by play direction.
@@ -703,7 +764,11 @@ class Engine {
         if (p.pstep[k] == 0xFF) continue;
         const uint8_t i = (uint8_t)(p.pval[k] >> 4);
         const uint8_t v = (uint8_t)(p.pval[k] & 15);
-        if (p.pstep[k] != sis[i] || !v) continue;
+        // i is a nibble, sis[] is NUM_INSTRUMENTS wide: bound it before the
+        // index. deserialize_pattern rejects an out-of-range instrument on load
+        // and prob_set now refuses to write one, so this should be unreachable
+        // — but it is an out-of-bounds read on the audio path if it ever is.
+        if (i >= NUM_INSTRUMENTS || p.pstep[k] != sis[i] || !v) continue;
         const bool hit = (i == INST_ACCENT) ? accent : ((mask >> i) & 1);
         if (hit && rng_u8() >= (uint8_t)(v << 4)) {
           if (i == INST_ACCENT) accent = false;

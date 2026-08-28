@@ -17,9 +17,20 @@ extern void d650_trace_read_ab(d650_host *h, char port, uint8_t v);
 // Decode derived from the schematic and validated in the host testbench:
 // PI1 = CE strobe (active high
 // at the CPU). PE2 picks the chip (0 = IC7, 1 = IC8); per-chip address =
-// PE3<<9 | PE0<<8 | PF<<4 | PD  (PD = rhythm 0-15, PF = step 0-15, PE0 =
+// PE3<<9 | PE0<<8 | PF<<4 | PD  (PF = step 0-15, PD = PATTERN 0-15, PE0 =
 // pattern group I/II — which is exactly why PE0 doubles as the I/II panel
 // indicator; PE3 = which nibble bank). PE1 is the OH data line, NOT address.
+// PD used to read "rhythm 0-15" here, which is ambiguous in exactly the place
+// it matters: it is the PATTERN axis, not a step-within-rhythm. Measured from
+// the outside (claim-094, tools/g14/probe_layout.c --mode sweeppat/sweepstep):
+// nibble = bank*512 + group*256 + step*16 + pattern, so the low nibble that PD
+// drives is the pattern and PF's stride-16 field is the step. A harness that
+// read this comment the other way compares the wrong cells. The arithmetic
+// above was always right; only the PD label was misleading.
+// Bank 3 is NOT a fourth data plane: it is a per-pattern parameter block whose
+// step axis indexes the parameter (slot 14 = clock divider, slot 15 = step
+// count minus one), not a step. Bank 1 is read once per step with no observed
+// effect on the trigger channel; its role is unknown.
 // Step data: bank {PE2=0,PE3=1} -> PORTD nibble, {0,0} -> PORTF (LT/SD/BD/AC),
 // {1,0} -> PORTE (CH/OH/CY/HT); {1,1} = counters/track scratch.
 static inline uint8_t ext_on(const d650_host *h) {
@@ -97,7 +108,7 @@ static void io_write(void *u, int port, uint8_t data) {
   data &= 0x0F;
   switch (port) {
     case UCOM4_PORTC: h->lat_c = data; ext_refresh(h); break; // uPD444 data latch
-    case UCOM4_PORTD: h->lat_d = data; ext_refresh(h); break; // RAM A0-3 (rhythm #)
+    case UCOM4_PORTD: h->lat_d = data; ext_refresh(h); break; // RAM A0-3 (PATTERN #, not a step)
     case UCOM4_PORTE: h->lat_e = data; ext_refresh(h); break; // A8-9 + chip sel / CH,OH,CY,HT + I/II
     case UCOM4_PORTF: h->lat_f = data; ext_refresh(h); break; // RAM A4-7 (step #) / LT,SD,BD,AC
     case UCOM4_PORTG: h->lat_g = data; break;                 // STEP LED drive
