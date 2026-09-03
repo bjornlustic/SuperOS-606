@@ -509,6 +509,7 @@
         <span id="fwVersion" title="Firmware version reported by the 606"></span>
         <span id="devRom" title="Whether a D650C mask ROM is installed on the 606 (uploaded to EEPROM or built into the firmware)"></span>
         <span id="deviceMode" title="Which firmware the 606 is currently running"></span>
+        <button class="btn-ghost" id="btnBoot" title="Reboot the 606 into its SysEx bootloader (0x4A) so a firmware update .syx can be sent from SysEx Librarian or MIDI-OX with no panel access">Reboot to bootloader</button>
       </div>
     </div>
     <div class="group">
@@ -583,7 +584,7 @@
       <span class="lbl">D650C mask ROM</span>
       <div class="group-inner" style="gap:6px;flex-wrap:wrap">
         <button class="btn" id="btnRomLoad"
-          title="The original D650C mask ROM is copyrighted and is NOT distributed with SuperOS-606. Load your own dump: a raw 2048-byte .bin, or a recpu/RE-303-format .syx">&#8593; Load ROM dump</button>
+          title="The D650C mask ROM is not included with SuperOS-606. Load your own dump: a raw 2048-byte .bin, or a nibble-format .syx">&#8593; Load ROM dump</button>
         <input type="file" id="fileRom" accept=".bin,.syx" />
         <span id="romStatus" title="File loaded into this converter (the chip in the MIDI strip above shows what is installed on the 606 itself)">no file loaded</span>
       </div>
@@ -638,6 +639,8 @@
         <button class="btn" id="btnNudgeL" title="Rotate all rows one step earlier">&#8592; Nudge</button>
         <button class="btn" id="btnNudgeR" title="Rotate all rows one step later">Nudge &#8594;</button>
         <button class="btn" id="btnRandAll" title="Random pattern (musical densities per voice)">Randomize</button>
+        <button class="btn" id="btnRandDevice" title="Let the 606 itself randomize this pattern (SysEx 0x2E, every instrument, accents and flams cleared), then read it back">On device</button>
+        <input type="number" id="randDensity" min="0" max="127" value="40" style="width:54px" title="On-device density 0-127: chance that a step is hit (0x2E)">
       </div>
     </div>
   </div>
@@ -869,6 +872,8 @@
   var CMD_VERSION       = 0x35;   // 606 -> editor: ASCII version + git rev
   var CMD_FRAM_PROBE    = 0x38;   // editor -> 606: probe the 303-CPU-board FRAM
   var CMD_FRAM_STATUS   = 0x39;   // 606 -> editor: pack7 [id[9], status_reg, rw_result]
+  var CMD_RANDOMIZE     = 0x2E;   // editor -> 606: fleet RANDOMIZE [pat, lane, density, seed_lo, seed_hi]
+  var CMD_ENTER_BOOT    = 0x4A;   // editor -> 606: reboot into the SysEx bootloader
   var ACK_NAMES = ['ok', 'bad_checksum', 'bad_index', 'bad_length'];
 
   var LS_KEY       = 'superos606_data_v1';
@@ -1789,6 +1794,27 @@
     commitEdit(); renderGrid();
     log('Randomized ' + GROUP_NAMES[editGroup] + ' P' + (activePat + 1), 'log-edit');
   });
+  // Fleet RANDOMIZE opcode: lane 0x7F = every instrument, seed 0 = device entropy.
+  // The 606 rewrites the pattern in its own store, so it is read back rather than guessed.
+  document.getElementById('btnRandDevice').addEventListener('click', function() {
+    if (!midiOut) { log('Device randomize skipped: connect MIDI output first', 'log-err'); return; }
+    if (deviceMode === 'd650c') { log('Device randomize needs the 606 in SuperOS mode', 'log-err'); return; }
+    var d = parseInt(document.getElementById('randDensity').value, 10);
+    if (isNaN(d)) d = 40;
+    d = Math.max(0, Math.min(127, d));
+    var abs = activeAbs();
+    sendSysex(new Uint8Array([SYX_MFR, CMD_RANDOMIZE, abs & 0x1f, 0x7f, d, 0, 0]));
+    log('Device randomize ' + absPatLabel(abs) + ' density ' + d + ' (0x2E)', 'log-edit');
+    setTimeout(function() { requestPattern(abs, true); }, 200);
+  });
+  // 0x4A: reboot into the resident SysEx bootloader, so a *-update.syx can be
+  // sent with SysEx Librarian / MIDI-OX without any panel access.
+  document.getElementById('btnBoot').addEventListener('click', function() {
+    if (!midiOut) { log('Bootloader jump skipped: connect MIDI output first', 'log-err'); return; }
+    if (!confirm('Reboot the 606 into its SysEx bootloader now? Patterns are untouched. Then send the firmware .syx with SysEx Librarian or MIDI-OX.')) return;
+    sendSysex(new Uint8Array([SYX_MFR, CMD_ENTER_BOOT]));
+    log('Asked the 606 to reboot into the bootloader (0x4A); send the update .syx now', 'log-edit');
+  });
 
   // ── Edit Live + Live Push toggles ──────────────────────────────────
   var editLiveBtn = document.getElementById('btnEditLive');
@@ -2132,10 +2158,10 @@
     rd.readAsText(f);
   });
 
-  // ── D650C mask ROM: user-supplied dump → recpu-format SysEx ────────
-  // The mask ROM is copyrighted, so SuperOS-606 ships without it; the user
+  // ── D650C mask ROM: user-supplied dump → nibble-format SysEx ────────
+  // SuperOS-606 ships without the mask ROM; the user
   // loads their own dump here (a raw 2048-byte .bin, or a .syx already in the
-  // recpu/RE-303 nibble format). Wire format, identical to the firmware's
+  // nibble format). Wire format, identical to the firmware's
   // rom_store.h receiver:
   //   F0 7D 03 03 7E 03 <blk> <2048 nibbles hi,lo> <ck hi> <ck lo> F7  (blk 0,1)
   //   F0 7D 03 03 7F 00 F7                                             (end)
@@ -2225,8 +2251,8 @@
       try {
         var rom;
         if (bytes.length === ROM_SIZE) rom = bytes;             // raw dump
-        else if (bytes[0] === 0xf0)    rom = romParseSyx(bytes); // recpu-format syx
-        else throw 'expected a raw 2048-byte .bin or a recpu-format .syx (got ' + bytes.length + ' bytes)';
+        else if (bytes[0] === 0xf0)    rom = romParseSyx(bytes); // nibble-format syx
+        else throw 'expected a raw 2048-byte .bin or a nibble-format .syx (got ' + bytes.length + ' bytes)';
         romLoaded(rom, f.name);
       } catch (e) {
         maskRom = null;
