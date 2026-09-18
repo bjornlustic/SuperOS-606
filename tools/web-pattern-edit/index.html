@@ -1234,6 +1234,7 @@
   // ── MIDI state ─────────────────────────────────────────────────────
   var midiAccess = null, midiOut = null, midiIn = null;
   var rxBuf = [];
+  var rxAnyCount = 0;   // any MIDI at all on the In port, for the failure messages
   var liveTimer = null;
   var lastPush = null;       // { g, p } of the last single pattern pushed (for ACK commit)
   var clkRunning = false;
@@ -2394,6 +2395,7 @@
   // Editor-driven, one item at a time: request -> wait for the dump -> next.
   // Retries each item twice on a 1.2 s timeout, then aborts.
   var syncQueue = [], syncTotal = 0, syncTimer = null, syncRetries = 0;
+  var syncBadDumps = 0;   // dumps that arrived but failed length/checksum
 
   function startFullSync() {
     if (!midiOut || !midiIn) return;
@@ -2402,6 +2404,7 @@
     for (var t = 0; t < NUM_TRACKS; t++)  syncQueue.push({ kind: 'trk', idx: t });
     syncTotal = syncQueue.length;
     syncRetries = 0;
+    syncBadDumps = 0;
     showSyncOverlay('Syncing with 606', 'Reading patterns and tracks...', syncTotal);
     requestNextSyncItem();
   }
@@ -2420,17 +2423,55 @@
     else                     sendSysex(new Uint8Array([SYX_MFR, CMD_REQ_TRACK,   item.idx & 7]));
     syncTimer = setTimeout(function() {
       syncTimer = null;
-      if (++syncRetries > 2) {
-        hideSyncOverlay();
-        syncQueue = [];
-        showErrorToast('Sync timed out — check the OUT → 606 port/cable and that the app firmware is running');
-        log('Full sync aborted: no reply', 'log-err');
-        return;
-      }
+      if (++syncRetries > 2) { abortFullSync('no reply'); return; }
       log('Sync: no reply, retry ' + syncRetries, 'log-err');
       requestNextSyncItem();
     }, 1200);
   }
+  /** End the sync and say WHY in terms the next bug report can act on.
+   *  `no reply` and `corrupt` are different faults: the first is a port/cable/
+   *  firmware problem, the second means the 606 answered and the bytes did not
+   *  survive the trip. Reporting the second as "no reply" (which this did) sends
+   *  the reader after the wrong one. */
+  function abortFullSync(why) {
+    var item = syncQueue.length ? syncQueue[0] : null;
+    var at = item ? (item.kind === 'pat' ? 'pattern ' + absPatLabel(item.idx)
+                                         : 'track ' + (item.idx + 1)) : '?';
+    hideSyncOverlay();
+    syncQueue = [];
+    if (why === 'corrupt') {
+      showErrorToast('Sync aborted — the 606 replied but the data arrived corrupt');
+      log('Full sync aborted at ' + at + ': ' + syncBadDumps + ' dump(s) arrived but failed ' +
+          'the length/checksum test. The 606 answered, so the port and cable are fine — the ' +
+          'bytes are being lost or altered in transit.', 'log-err');
+    } else {
+      showErrorToast('Sync timed out — check the OUT → 606 port/cable and that the app firmware is running');
+      log('Full sync aborted at ' + at + ': no reply' +
+          (rxAnyCount === 0
+            ? '. NOTHING has arrived on In="' + (midiIn ? midiIn.name : '?') + '" since connecting: ' +
+              'either that is the wrong input port, the 606 MIDI OUT is not plugged into it, or ' +
+              'another application still holds the port.'
+            : ' (' + rxAnyCount + ' MIDI messages did arrive, so the cable is fine — the 606 is ' +
+              'not answering this request)') +
+          (syncBadDumps ? '. ' + syncBadDumps + ' earlier dump(s) also arrived corrupt.' : ''), 'log-err');
+    }
+  }
+
+  /** A dump for the head of the queue arrived but did not survive the trip.
+   *  Re-request it NOW rather than swallowing it and waiting out the 1.2 s
+   *  timeout, which then reported "no reply" about a reply that did arrive.
+   *  Shares the retry budget, so a permanently bad item still aborts. */
+  function syncItemFailed(kind, idx) {
+    if (!syncQueue.length) return false;
+    var head = syncQueue[0];
+    if (head.kind !== kind || head.idx !== idx) return false;
+    syncBadDumps++;
+    if (++syncRetries > 2) { abortFullSync('corrupt'); return true; }
+    log('Sync: re-requesting ' + kind + ' ' + idx + ' (retry ' + syncRetries + ')', 'log-err');
+    requestNextSyncItem();   // same head, timer restarted
+    return true;
+  }
+
   /** A dump matching the head of the sync queue arrived; advance the queue. */
   function syncItemDone(kind, idx) {
     if (!syncQueue.length) return false;
@@ -2498,12 +2539,34 @@
     var cmd = bytes[1];
 
     if (cmd === CMD_PATTERN_DUMP) {
-      if (bytes.length < 5 + PACKED_PATTERN) { log('0x11 too short (' + bytes.length + ')', 'log-err'); return; }
-      var pat = bytes[2] & 0x1f;
+      // Every failure below names the pattern, the size we got against the size
+      // we expect, and (for a checksum) both values. A bare "checksum mismatch"
+      // cannot tell a corrupted packet from a firmware whose PATTERN_BYTES no
+      // longer matches this editor's 236 -- an over-long dump passes the length
+      // test and then fails the checksum, which looks identical.
+      var pat = (bytes.length >= 3) ? (bytes[2] & 0x1f) : 0;
+      var want = 5 + PACKED_PATTERN;
+      if (bytes.length < want) {
+        log('0x11 pattern ' + absPatLabel(pat) + ' truncated: ' + bytes.length +
+            ' bytes, expected ' + want, 'log-err');
+        syncItemFailed('pat', pat); return;
+      }
       var cx  = bytes[3] | (bytes[4] << 7);
       var raw = unpack7(bytes.subarray(5), PATTERN_BYTES);
-      if (!raw)                 { log('0x11 unpack failed', 'log-err'); return; }
-      if (xorBytes(raw) !== cx) { log('0x11 checksum mismatch', 'log-err'); return; }
+      if (!raw) {
+        log('0x11 pattern ' + absPatLabel(pat) + ' unpack failed (' + bytes.length + ' bytes)', 'log-err');
+        syncItemFailed('pat', pat); return;
+      }
+      var got = xorBytes(raw);
+      if (got !== cx) {
+        log('0x11 pattern ' + absPatLabel(pat) + ' checksum mismatch: computed 0x' +
+            got.toString(16) + ', message says 0x' + cx.toString(16) + ' (' + bytes.length +
+            ' bytes, expected ' + want + ')' +
+            (bytes.length > want ? ' — the dump is LONGER than this editor expects, so the 606 ' +
+                                   'firmware and this editor disagree on the pattern size'
+                                 : ''), 'log-err');
+        syncItemFailed('pat', pat); return;
+      }
       var g = (pat / PATS_PER_GROUP) | 0, p = pat % PATS_PER_GROUP;
       groups[g][p].set(raw);
       pushHistory(g, p);
@@ -2522,12 +2585,25 @@
     }
 
     if (cmd === CMD_TRACK_DUMP) {
-      if (bytes.length < 5 + PACKED_TRACK) { log('0x25 too short (' + bytes.length + ')', 'log-err'); return; }
-      var t  = bytes[2] & 7;
+      var t = (bytes.length >= 3) ? (bytes[2] & 7) : 0;
+      var twant = 5 + PACKED_TRACK;
+      if (bytes.length < twant) {
+        log('0x25 track ' + (t + 1) + ' truncated: ' + bytes.length + ' bytes, expected ' + twant, 'log-err');
+        syncItemFailed('trk', t); return;
+      }
       var tx = bytes[3] | (bytes[4] << 7);
       var traw = unpack7(bytes.subarray(5), TRACK_BYTES);
-      if (!traw)                 { log('0x25 unpack failed', 'log-err'); return; }
-      if (xorBytes(traw) !== tx) { log('0x25 checksum mismatch', 'log-err'); return; }
+      if (!traw) {
+        log('0x25 track ' + (t + 1) + ' unpack failed (' + bytes.length + ' bytes)', 'log-err');
+        syncItemFailed('trk', t); return;
+      }
+      var tgot = xorBytes(traw);
+      if (tgot !== tx) {
+        log('0x25 track ' + (t + 1) + ' checksum mismatch: computed 0x' + tgot.toString(16) +
+            ', message says 0x' + tx.toString(16) + ' (' + bytes.length + ' bytes, expected ' +
+            twant + ')', 'log-err');
+        syncItemFailed('trk', t); return;
+      }
       tracks[t].len = Math.min(TRACK_MAX_PATS, traw[0]);
       for (var i = 0; i < TRACK_MAX_PATS; i++)
         tracks[t].pat[i] = traw[1 + i] % NUM_PATTERNS;
@@ -2816,23 +2892,68 @@
     if (start >= 0) rxBuf = rxBuf.slice(start);
     else rxBuf = [];
   }
+  // Reassembly, and the one rule that matters: A REALTIME BYTE IS LEGAL
+  // ANYWHERE, including between two data bytes of a SysEx, and the 606 puts
+  // them there. tx_raw() in midi.cpp writes forwarded MIDI clock STRAIGHT to
+  // the UART, bypassing the message queue, while a dump is still draining out
+  // of it -- deliberately, so forwarding can never stall the loop. A pattern
+  // dump is 277 bytes, which is 89 ms at 31250 baud, so a 606 slaved to a
+  // running clock splices roughly four 0xF8 into the middle of every dump.
+  //
+  // Browsers differ on whether they hand those over as their own events or
+  // inline in the chunk. Inline ones used to be pushed into rxBuf as payload:
+  // one extra byte shifts everything after it, the message is 276 bytes
+  // instead of 275 so it still passes the length test, and it fails the
+  // checksum. That is the "0x11 checksum mismatch" a user saw on every single
+  // pattern. An ack or a version reply is 5 bytes and almost never spans a
+  // clock byte, which is why only the big dumps broke and everything else
+  // looked healthy.
+  function hex8(d) {
+    return Array.prototype.slice.call(d.subarray(0, 8)).map(function(b) {
+      return (b < 16 ? '0' : '') + b.toString(16);
+    }).join(' ');
+  }
+  /** Append a chunk to the SysEx buffer, pulling realtime OUT of it.
+   *  Returns how many payload bytes were added. */
+  function pushSysexChunk(d) {
+    var added = 0;
+    for (var i = 0; i < d.length; i++) {
+      var b = d[i];
+      if (b >= 0xf8) { handleRealtime(b); continue; }   // legal mid-SysEx: never payload
+      rxBuf.push(b);
+      added++;
+    }
+    if (rxBuf.length && rxBuf[rxBuf.length - 1] === 0xf7) drainCompleteSysex();
+    return added;
+  }
+  function dropPartialSysex(why) {
+    if (!rxBuf.length) return;
+    log('RX SysEx dropped after ' + rxBuf.length + ' bytes: ' + why, 'log-err');
+    rxBuf = [];
+  }
   function onMidi(ev) {
     var d = ev.data;
     if (!d || !d.length) return;
-    if (d[0] >= 0x80 && d[0] < 0xf0) { for (var k = 0; k < d.length; k++) feedChannelByte(d[k]); return; }
-    if (d[0] >= 0xf8) { handleRealtime(d[0]); return; }
-    if (d[0] === 0xf0) {
-      rxBuf = [];
-      for (var i = 0; i < d.length; i++) rxBuf.push(d[i]);
-      if (rxBuf[rxBuf.length - 1] === 0xf7) drainCompleteSysex();
+    rxAnyCount++;
+    var b0 = d[0];
+    if (b0 === 0xf0) {                                   // start (or restart)
+      dropPartialSysex('a new message started');
+      if (d.length > 8) log('RX SysEx chunk [' + d.length + ' bytes]: ' + hex8(d) + ' ...', 'log-syx');
+      pushSysexChunk(d);
       return;
     }
-    if (rxBuf.length > 0) {
-      if (d[0] < 0x80 || d[0] === 0xf7) {
-        for (var j = 0; j < d.length; j++) rxBuf.push(d[j]);
-        if (rxBuf[rxBuf.length - 1] === 0xf7) drainCompleteSysex();
-      } else if (d[0] < 0xf8) { rxBuf = []; }
+    if (rxBuf.length && (b0 < 0x80 || b0 === 0xf7 || b0 >= 0xf8)) {   // continuation
+      var n = pushSysexChunk(d);
+      if (n) log('RX SysEx continuation [' + n + ' of ' + d.length + ' bytes, buf=' + rxBuf.length + ']', 'log-syx');
+      return;
     }
+    if (b0 >= 0xf8) { handleRealtime(b0); return; }
+    if (b0 >= 0x80 && b0 < 0xf0) {                       // channel message
+      dropPartialSysex('status byte 0x' + b0.toString(16));
+      for (var k = 0; k < d.length; k++) feedChannelByte(d[k]);
+      return;
+    }
+    dropPartialSysex('status byte 0x' + b0.toString(16));   // 0xf1..0xf6
   }
 
   // ── Port binding ───────────────────────────────────────────────────
